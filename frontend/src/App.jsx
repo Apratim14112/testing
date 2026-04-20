@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000'
+const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:5001'
+const IPFS_GATEWAY_BASE = 'https://gateway.pinata.cloud/ipfs/'
+const SEPOLIA_TX_BASE = 'https://sepolia.etherscan.io/tx/'
 
 const formatPercent = (value) => `${Math.round(value * 100)}%`
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max)
@@ -50,7 +52,55 @@ const getDiseaseInfo = (label) => {
   return `${formatLabel(label)} is a model-predicted skin condition label. This result is educational only, not a diagnosis. If symptoms are persistent, painful, bleeding, or worsening, seek in-person evaluation from a dermatologist.`
 }
 
+const getAccountLabel = (user) => user?.name || user?.email || user?.phone || 'Saved account'
+const getAccountIdentifier = (user) => user?.email || user?.phone || ''
+const isReportReady = (report) => !!(report?.json_cid && report?.pdf_cid && report?.hash && report?.tx_hash)
+
+const normalizePredictResponse = (data) => {
+  const safeTop5 = Array.isArray(data?.top5) ? data.top5 : []
+  const safeTop3 = Array.isArray(data?.top3) && data.top3.length > 0 ? data.top3 : safeTop5.slice(0, 3)
+  const topPrediction =
+    typeof data?.prediction === 'object' && data?.prediction !== null
+      ? data.prediction
+      : safeTop5[0] || {
+          index: -1,
+          label: typeof data?.prediction === 'string' ? data.prediction : 'Unknown',
+          probability: 0
+        }
+  const top5Combined =
+    typeof data?.top5_combined === 'number'
+      ? data.top5_combined
+      : safeTop5.slice(0, 5).reduce((sum, item) => sum + (Number(item?.probability) || 0), 0)
+
+  return {
+    ...data,
+    prediction: topPrediction,
+    top3: safeTop3,
+    top5: safeTop5,
+    top5_combined: top5Combined,
+    model: data?.model || { name: data?.used_model || 'unknown', version: data?.model_version || 'v1.0' }
+  }
+}
+
 export default function App() {
+  const [authMode, setAuthMode] = useState('signin')
+  const [authLoading, setAuthLoading] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const [authForm, setAuthForm] = useState({
+    name: '',
+    email: '',
+    phone: '',
+    identifier: '',
+    password: ''
+  })
+  const [currentUser, setCurrentUser] = useState(() => {
+    const saved = window.localStorage.getItem('dermalyze-user')
+    return saved ? JSON.parse(saved) : null
+  })
+  const [savedAccounts, setSavedAccounts] = useState(() => {
+    const saved = window.localStorage.getItem('dermalyze-saved-accounts')
+    return saved ? JSON.parse(saved) : []
+  })
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState(null)
   const [result, setResult] = useState(null)
@@ -65,8 +115,12 @@ export default function App() {
     blur: 'unknown'
   })
   const [history, setHistory] = useState([])
+  const [reports, setReports] = useState([])
   const [skinCloseupWarning, setSkinCloseupWarning] = useState(false)
   const [diseaseInfoOpen, setDiseaseInfoOpen] = useState(null)
+  const [showFullHistory, setShowFullHistory] = useState(false)
+  const [openHistoryRows, setOpenHistoryRows] = useState({})
+  const [verificationByReportId, setVerificationByReportId] = useState({})
   const videoRef = useRef(null)
   const streamRef = useRef(null)
 
@@ -212,6 +266,185 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
 
+  const updateAuthField = (field, value) => {
+    setAuthForm((prev) => ({ ...prev, [field]: value }))
+  }
+
+  const fetchReports = async (user = currentUser) => {
+    if (!user?.id) return
+    const response = await fetch(`${API_URL}/api/reports?user_id=${encodeURIComponent(user.id)}`)
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Unable to load reports')
+    setReports(Array.isArray(data.reports) ? data.reports : [])
+  }
+
+  const toggleHistoryRow = (reportId) => {
+    setOpenHistoryRows((prev) => ({
+      ...prev,
+      [reportId]: !prev[reportId]
+    }))
+  }
+
+  const verifyHistoryReport = async (entry) => {
+    const reportId = entry?.reportId
+    const jsonCid = entry?.json_cid
+    if (!reportId || !jsonCid) return
+
+    setVerificationByReportId((prev) => ({
+      ...prev,
+      [reportId]: { status: 'loading', message: 'Verifying report integrity...' }
+    }))
+
+    try {
+      const response = await fetch(`${API_URL}/verify/${encodeURIComponent(jsonCid)}`)
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || data.detail || 'Verification failed.')
+      const verified = String(data.status || '').toLowerCase() === 'verified'
+      setVerificationByReportId((prev) => ({
+        ...prev,
+        [reportId]: {
+          status: verified ? 'verified' : 'tampered',
+          message: verified
+            ? 'Verified'
+            : 'Tampered: the recomputed JSON hash does not match the on-chain record.'
+        }
+      }))
+    } catch (err) {
+      setVerificationByReportId((prev) => ({
+        ...prev,
+        [reportId]: { status: 'error', message: err.message || 'Verification failed.' }
+      }))
+    }
+  }
+
+  useEffect(() => {
+    if (!currentUser?.id) return
+    fetchReports(currentUser).catch(() => {})
+  }, [currentUser?.id])
+
+  useEffect(() => {
+    if (!result?.reportId) return
+    if (result.persistence_status === 'complete' && isReportReady(result)) {
+      fetchReports().catch(() => {})
+      return
+    }
+    if (result.persistence_status === 'error') return
+
+    let cancelled = false
+    const pollStatus = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/report-status/${result.reportId}`)
+        if (!response.ok) return
+        const status = await response.json()
+        if (cancelled) return
+
+        setResult((current) => ({
+          ...current,
+          ...status,
+          persistence_status: status.persistence_status || current.persistence_status,
+          persistence_message: status.persistence_message || current.persistence_message
+        }))
+
+        if (status.persistence_status === 'complete' && isReportReady(status)) {
+          fetchReports().catch(() => {})
+        }
+      } catch {
+        // Transient polling failures are safe to ignore; the next tick can recover.
+      }
+    }
+
+    pollStatus()
+    const intervalId = window.setInterval(pollStatus, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(intervalId)
+    }
+  }, [result?.reportId, result?.persistence_status])
+
+  const rememberAccount = (user) => {
+    setSavedAccounts((prev) => {
+      const next = [user, ...prev.filter((item) => getAccountIdentifier(item) !== getAccountIdentifier(user))]
+      const trimmed = next.slice(0, 5)
+      window.localStorage.setItem('dermalyze-saved-accounts', JSON.stringify(trimmed))
+      return trimmed
+    })
+  }
+
+  const handleAuthSubmit = async (event) => {
+    event.preventDefault()
+    setAuthLoading(true)
+    setAuthError('')
+
+    const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/signin'
+    const payload =
+      authMode === 'signup'
+        ? {
+            name: authForm.name.trim(),
+            email: authForm.email.trim(),
+            phone: authForm.phone.trim(),
+            password: authForm.password
+          }
+        : {
+            identifier: authForm.identifier.trim(),
+            password: authForm.password
+          }
+
+    try {
+      const response = await fetch(`${API_URL}${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.error || 'Authentication failed')
+      }
+      setCurrentUser(data.user)
+      window.localStorage.setItem('dermalyze-user', JSON.stringify(data.user))
+      rememberAccount(data.user)
+      fetchReports(data.user).catch(() => {})
+      setAuthForm({
+        name: '',
+        email: '',
+        phone: '',
+        identifier: '',
+        password: ''
+      })
+    } catch (err) {
+      const message =
+        err instanceof TypeError
+          ? 'Backend unavailable. Start the Flask server on port 5001, then try again.'
+          : err.message || 'Authentication failed'
+      setAuthError(message)
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  const handleSignOut = () => {
+    setCurrentUser(null)
+    setResult(null)
+    setFile(null)
+    setPreview(null)
+    setError('')
+    setReports([])
+    setOpenHistoryRows({})
+    setVerificationByReportId({})
+    window.localStorage.removeItem('dermalyze-user')
+  }
+
+  const handleSwitchAccount = (account) => {
+    setAuthMode('signin')
+    setAuthError('')
+    setCurrentUser(null)
+    window.localStorage.removeItem('dermalyze-user')
+    setAuthForm((prev) => ({
+      ...prev,
+      identifier: getAccountIdentifier(account),
+      password: ''
+    }))
+  }
+
   const onSubmit = async (event) => {
     event.preventDefault()
     if (!file) {
@@ -224,6 +457,9 @@ export default function App() {
 
     const formData = new FormData()
     formData.append('image', file)
+    if (currentUser?.id) {
+      formData.append('user_id', currentUser.id)
+    }
     if (modalityOverride !== 'auto') {
       formData.append('modality', modalityOverride)
     }
@@ -240,12 +476,161 @@ export default function App() {
       if (preview) {
         setHistory((prev) => [preview, ...prev].slice(0, 2))
       }
-      setResult(data)
+      setResult(normalizePredictResponse(data))
     } catch (err) {
-      setError(err.message || 'Prediction failed')
+      const message =
+        err instanceof TypeError
+          ? 'Backend unavailable. Start the Flask server on port 5001, then try again.'
+          : err.message || 'Prediction failed'
+      setError(message)
     } finally {
       setLoading(false)
     }
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="auth-shell">
+        <section className="auth-hero">
+          <p className="pill">Private Access</p>
+          <h1>Dermalyze Account</h1>
+          <p className="subtitle">
+            Sign in to save your access to the skin screening workspace. You can use
+            your email or phone number and your password is stored securely as a hash.
+          </p>
+          <div className="auth-points">
+            <div className="auth-point">
+              <strong>Email or phone</strong>
+              <span>Use whichever is easier when you come back.</span>
+            </div>
+            <div className="auth-point">
+              <strong>Local storage</strong>
+              <span>User records are saved in the backend project data.</span>
+            </div>
+            <div className="auth-point">
+              <strong>Protected password</strong>
+              <span>Passwords are not stored as plain text.</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="auth-card">
+          <div className="auth-switch">
+            <button
+              type="button"
+              className={authMode === 'signin' ? 'auth-tab active' : 'auth-tab'}
+              onClick={() => {
+                setAuthMode('signin')
+                setAuthError('')
+              }}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              className={authMode === 'signup' ? 'auth-tab active' : 'auth-tab'}
+              onClick={() => {
+                setAuthMode('signup')
+                setAuthError('')
+              }}
+            >
+              Sign up
+            </button>
+          </div>
+
+          <form className="auth-form" onSubmit={handleAuthSubmit}>
+            {authMode === 'signup' && (
+              <label className="auth-field">
+                <span>Name</span>
+                <input
+                  type="text"
+                  value={authForm.name}
+                  onChange={(e) => updateAuthField('name', e.target.value)}
+                  placeholder="Your name"
+                />
+              </label>
+            )}
+
+            {authMode === 'signup' ? (
+              <>
+                <label className="auth-field">
+                  <span>Email</span>
+                  <input
+                    type="email"
+                    value={authForm.email}
+                    onChange={(e) => updateAuthField('email', e.target.value)}
+                    placeholder="name@example.com"
+                  />
+                </label>
+                <label className="auth-field">
+                  <span>Phone</span>
+                  <input
+                    type="tel"
+                    value={authForm.phone}
+                    onChange={(e) => updateAuthField('phone', e.target.value)}
+                    placeholder="9876543210"
+                  />
+                </label>
+              </>
+            ) : (
+              <label className="auth-field">
+                <span>Email or phone</span>
+                <input
+                  type="text"
+                  value={authForm.identifier}
+                  onChange={(e) => updateAuthField('identifier', e.target.value)}
+                  placeholder="name@example.com or 9876543210"
+                />
+              </label>
+            )}
+
+            <label className="auth-field">
+              <span>Password</span>
+              <input
+                type="password"
+                value={authForm.password}
+                onChange={(e) => updateAuthField('password', e.target.value)}
+                placeholder="At least 6 characters"
+              />
+            </label>
+
+            {authError && <p className="error">{authError}</p>}
+
+            <button type="submit" className="primary-action" disabled={authLoading}>
+              {authLoading
+                ? authMode === 'signup'
+                  ? 'Creating account...'
+                  : 'Signing in...'
+                : authMode === 'signup'
+                  ? 'Create account'
+                  : 'Sign in'}
+            </button>
+          </form>
+
+          {savedAccounts.length > 0 && (
+            <div className="account-switcher">
+              <div className="account-switcher-header">
+                <strong>Switch account</strong>
+                <span>Pick a saved account, then enter its password to continue.</span>
+              </div>
+              <div className="account-list">
+                {savedAccounts.map((account) => (
+                  <button
+                    key={getAccountIdentifier(account)}
+                    type="button"
+                    className="account-chip"
+                    onClick={() => handleSwitchAccount(account)}
+                  >
+                    <strong>{getAccountLabel(account)}</strong>
+                    <span>{getAccountIdentifier(account)}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+    )
   }
 
   return (
@@ -259,6 +644,9 @@ export default function App() {
             is not a medical device and cannot diagnose disease.
           </p>
           <div className="toggle-row">
+            <span className="user-badge">
+              Logged in as {getAccountLabel(currentUser)}
+            </span>
             <button
               type="button"
               className="secondary-action"
@@ -266,8 +654,28 @@ export default function App() {
             >
               {theme === 'light' ? 'Dark mode' : 'Light mode'}
             </button>
-            <button type="button" className="secondary-action" onClick={() => window.print()}>
-              Save result as PDF
+            <button
+              type="button"
+              className="secondary-action"
+              onClick={() => {
+                if (result?.pdf_cid) {
+                  window.open(`${IPFS_GATEWAY_BASE}${result.pdf_cid}`, '_blank', 'noopener,noreferrer')
+                  return
+                }
+                window.print()
+              }}
+            >
+              {result?.pdf_cid ? 'Download report PDF' : 'Save result as PDF'}
+            </button>
+            <button
+              type="button"
+              className="secondary-action"
+              onClick={() => handleSwitchAccount(currentUser)}
+            >
+              Switch account
+            </button>
+            <button type="button" className="secondary-action" onClick={handleSignOut}>
+              Log out
             </button>
           </div>
         </div>
@@ -386,8 +794,8 @@ export default function App() {
                 <h4>Session snapshot</h4>
                 <div className="snapshot-row">
                   <div>
-                    <strong>{history.length}</strong>
-                    <span>saved images</span>
+                    <strong>{reports.length}</strong>
+                    <span>saved reports</span>
                   </div>
                   <div>
                     <strong>{result ? '1' : '0'}</strong>
@@ -399,6 +807,115 @@ export default function App() {
                     {history.slice(0, 3).map((src) => (
                       <img key={src} src={src} alt="Recent upload" />
                     ))}
+                  </div>
+                )}
+                <div className="snapshot-footer">
+                  <button
+                    type="button"
+                    className="history-toggle"
+                    onClick={() => setShowFullHistory((prev) => !prev)}
+                  >
+                    {showFullHistory ? 'Hide full history' : 'Show full history'}
+                  </button>
+                </div>
+
+                {showFullHistory && (
+                  <div className="history-list" aria-label="Saved blockchain report history">
+                    {!reports.length && <p className="hint">No saved reports yet.</p>}
+                    {reports.map((entry) => {
+                      const key = `${entry.reportId}-${entry.timestamp}`
+                      const isOpen = !!openHistoryRows[entry.reportId]
+                      const verificationState = verificationByReportId[entry.reportId] || null
+                      const isVerifying = verificationState?.status === 'loading'
+
+                      return (
+                        <div key={key} className="history-item">
+                          <div className="history-row">
+                            <span className="history-time">{entry.timestamp || '--'}</span>
+                            <span className="history-id">{entry.reportId || '--'}</span>
+                            <button
+                              type="button"
+                              className="history-dropdown"
+                              onClick={() => toggleHistoryRow(entry.reportId)}
+                              aria-label={isOpen ? 'Collapse metadata' : 'Expand metadata'}
+                              aria-expanded={isOpen}
+                            >
+                              {isOpen ? 'v' : '>'}
+                            </button>
+                          </div>
+
+                          {isOpen && (
+                            <div className="history-meta">
+                              <ul className="chain-list">
+                                <li>
+                                  <span>Report ID</span>
+                                  <strong>{entry.reportId || '--'}</strong>
+                                </li>
+                                <li>
+                                  <span>Timestamp</span>
+                                  <strong>{entry.timestamp || '--'}</strong>
+                                </li>
+                                <li>
+                                  <span>Model</span>
+                                  <strong>
+                                    {(entry.model?.name || '--')} ({entry.model?.version || '--'})
+                                  </strong>
+                                </li>
+                                <li>
+                                  <span>JSON CID</span>
+                                  {entry.json_cid ? (
+                                    <a href={IPFS_GATEWAY_BASE + entry.json_cid} target="_blank" rel="noreferrer">
+                                      {entry.json_cid}
+                                    </a>
+                                  ) : (
+                                    <strong>--</strong>
+                                  )}
+                                </li>
+                                <li>
+                                  <span>PDF CID</span>
+                                  {entry.pdf_cid ? (
+                                    <a href={IPFS_GATEWAY_BASE + entry.pdf_cid} target="_blank" rel="noreferrer">
+                                      {entry.pdf_cid}
+                                    </a>
+                                  ) : (
+                                    <strong>--</strong>
+                                  )}
+                                </li>
+                                <li>
+                                  <span>JSON Hash</span>
+                                  <strong className="mono">{entry.hash || '--'}</strong>
+                                </li>
+                                <li>
+                                  <span>Tx Hash</span>
+                                  {entry.tx_hash ? (
+                                    <a href={SEPOLIA_TX_BASE + entry.tx_hash} target="_blank" rel="noreferrer" className="mono">
+                                      {entry.tx_hash}
+                                    </a>
+                                  ) : (
+                                    <strong>--</strong>
+                                  )}
+                                </li>
+                              </ul>
+                              <div className="verify-row">
+                                <button
+                                  type="button"
+                                  className="secondary-action verify-button"
+                                  onClick={() => verifyHistoryReport(entry)}
+                                  disabled={isVerifying || !entry.json_cid}
+                                >
+                                  {isVerifying ? 'Verifying...' : 'Verify'}
+                                </button>
+                                {!!verificationState?.message && (
+                                  <p className={`verify-message ${verificationState.status || ''}`}>
+                                    {verificationState.message}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
                 )}
               </div>
@@ -423,6 +940,33 @@ export default function App() {
                   <div className="insight-tile">
                     <strong>{quality.blur === 'sharp' ? 'Clear' : quality.blur === 'blur' ? 'Blur' : '—'}</strong>
                     <span>Image clarity</span>
+                  </div>
+                </div>
+              </div>
+              <div className="support-card blockchain-card">
+                <div className="blockchain-header">
+                  <h4>Blockchain audit</h4>
+                  <span className={result?.persistence_status === 'complete' ? 'ledger-led online' : 'ledger-led'} />
+                </div>
+                <p className="muted">
+                  {result?.persistence_status === 'complete'
+                    ? 'Latest assessment sealed through IPFS and Sepolia.'
+                    : result?.persistence_status === 'error'
+                      ? result.persistence_message || 'Blockchain storage failed.'
+                      : 'Run an analysis to create a verifiable blockchain record.'}
+                </p>
+                <div className="ledger-stack">
+                  <div className="ledger-row">
+                    <span>Status</span>
+                    <strong>{result?.persistence_status || 'waiting'}</strong>
+                  </div>
+                  <div className="ledger-row">
+                    <span>Report</span>
+                    <strong>{result?.reportId || '--'}</strong>
+                  </div>
+                  <div className="ledger-row hash-row">
+                    <span>Tx hash</span>
+                    <strong>{result?.tx_hash || 'pending'}</strong>
                   </div>
                 </div>
               </div>
@@ -600,6 +1144,69 @@ export default function App() {
                 {result.guidance.warnings.map((warning) => (
                   <p key={warning}>{warning}</p>
                 ))}
+              </div>
+
+              <div className="chain-card">
+                <h4>Blockchain report metadata</h4>
+                {result.persistence_status !== 'complete' ? (
+                  <p className="processing-note">
+                    {result.persistence_status === 'error'
+                      ? result.persistence_message || 'Blockchain storage failed.'
+                      : 'processing transaction...'}
+                  </p>
+                ) : (
+                  <p className="hint">Verification status is intentionally checked live from IPFS and chain logs.</p>
+                )}
+                <ul className="chain-list">
+                  <li>
+                    <span>Report ID</span>
+                    <strong>{result.reportId || '--'}</strong>
+                  </li>
+                  <li>
+                    <span>Timestamp</span>
+                    <strong>{result.timestamp || '--'}</strong>
+                  </li>
+                  <li>
+                    <span>Model</span>
+                    <strong>
+                      {(result.model?.name || result.used_model || '--')} ({result.model?.version || result.model_version || '--'})
+                    </strong>
+                  </li>
+                  <li>
+                    <span>JSON CID</span>
+                    {result.json_cid ? (
+                      <a href={IPFS_GATEWAY_BASE + result.json_cid} target="_blank" rel="noreferrer">
+                        {result.json_cid}
+                      </a>
+                    ) : (
+                      <strong>--</strong>
+                    )}
+                  </li>
+                  <li>
+                    <span>PDF CID</span>
+                    {result.pdf_cid ? (
+                      <a href={IPFS_GATEWAY_BASE + result.pdf_cid} target="_blank" rel="noreferrer">
+                        {result.pdf_cid}
+                      </a>
+                    ) : (
+                      <strong>--</strong>
+                    )}
+                  </li>
+                  <li>
+                    <span>JSON Hash</span>
+                    <strong className="mono">{result.hash || '--'}</strong>
+                  </li>
+                  <li>
+                    <span>Tx Hash</span>
+                    {result.tx_hash ? (
+                      <a href={SEPOLIA_TX_BASE + result.tx_hash} target="_blank" rel="noreferrer" className="mono">
+                        {result.tx_hash}
+                      </a>
+                    ) : (
+                      <strong>--</strong>
+                    )}
+                  </li>
+                </ul>
               </div>
 
               <div className="trackers-grid">

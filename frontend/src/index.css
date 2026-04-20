@@ -1,54 +1,122 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap');
+
 :root {
-  font-family: 'Space Grotesk', 'Segoe UI', sans-serif;
-  color: #24302b;
-  background-color: #f8faf9;
-  --ink: #24302b;
-  --muted: #7a8a83;
-  --accent: #4f7663;
-  --accent-2: #a7c4b5;
-  --accent-3: #2f4a3d;
-  --paper: #ffffff;
-  --panel: #f2f6f4;
-  --shadow: rgba(15, 23, 42, 0.08);
-  --border: rgba(15, 23, 42, 0.12);
-  --success: #2e7d63;
-  --warn: #b37a3b;
+  font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+  color: #2d3436;
+  background-color: #e0e5ec;
+  --background: #e0e5ec;
+  --foreground: #f0f2f5;
+  --muted-surface: #d1d9e6;
+  --ink: #2d3436;
+  --muted: #4a5568;
+  --accent: #ff4757;
+  --accent-2: #22c55e;
+  --accent-3: #2d3436;
+  --accent-foreground: #ffffff;
+  --paper: #e0e5ec;
+  --panel: #f0f2f5;
+  --shadow: rgba(163, 177, 198, 0.72);
+  --border: #babecc;
+  --border-light: #ffffff;
+  --border-dark: #a3b1c6;
+  --success: #15803d;
+  --warn: #b45309;
+  --danger: #b91c1c;
+  --mono: 'JetBrains Mono', 'Roboto Mono', ui-monospace, monospace;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+  --shadow-card: 8px 8px 16px #babecc, -8px -8px 16px #ffffff;
+  --shadow-floating: 12px 12px 24px #babecc, -12px -12px 24px #ffffff, inset 1px 1px 0 rgba(255, 255, 255, 0.65);
+  --shadow-pressed: inset 6px 6px 12px #babecc, inset -6px -6px 12px #ffffff;
+  --shadow-recessed: inset 4px 4px 8px #babecc, inset -4px -4px 8px #ffffff;
+  --shadow-sharp: 4px 4px 8px rgba(0, 0, 0, 0.15), -1px -1px 1px rgba(255, 255, 255, 0.8);
+  --shadow-accent: 4px 4px 10px rgba(166, 50, 60, 0.42), -4px -4px 10px rgba(255, 112, 122, 0.46);
+  --mechanical-ease: cubic-bezier(0.175, 0.885, 0.32, 1.275);
 }
 
 [data-theme='dark'] {
-  color: #e6e6e6;
-  background-color: #0b0f10;
-  --ink: #e6e6e6;
-  --muted: #a1a8b3;
-  --accent: #2dd4bf;
-  --accent-2: #f59e0b;
-  --accent-3: #0c3b38;
-  --paper: #11161a;
-  --panel: #0f1418;
-  --shadow: rgba(0, 0, 0, 0.5);
-  --border: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  background-color: #2d3436;
+  --background: #2d3436;
+  --foreground: #34434a;
+  --muted-surface: #20282d;
+  --ink: #ffffff;
+  --muted: #d1d9e6;
+  --accent: #ff4757;
+  --accent-2: #22c55e;
+  --accent-3: #f0f2f5;
+  --paper: #2d3436;
+  --panel: #34434a;
+  --shadow: rgba(0, 0, 0, 0.46);
+  --border: rgba(255, 255, 255, 0.16);
+  --border-light: rgba(255, 255, 255, 0.18);
+  --border-dark: rgba(0, 0, 0, 0.55);
   --success: #4ade80;
-  --warn: #f59e0b;
+  --warn: #facc15;
+  --danger: #fb7185;
+  --shadow-card: 8px 8px 16px rgba(0, 0, 0, 0.46), -8px -8px 16px rgba(255, 255, 255, 0.06);
+  --shadow-floating: 12px 12px 24px rgba(0, 0, 0, 0.56), -12px -12px 24px rgba(255, 255, 255, 0.07), inset 1px 1px 0 rgba(255, 255, 255, 0.14);
+  --shadow-pressed: inset 6px 6px 12px rgba(0, 0, 0, 0.52), inset -6px -6px 12px rgba(255, 255, 255, 0.08);
+  --shadow-recessed: inset 4px 4px 8px rgba(0, 0, 0, 0.52), inset -4px -4px 8px rgba(255, 255, 255, 0.08);
 }
 
 * {
   box-sizing: border-box;
 }
 
+html {
+  min-width: 320px;
+}
+
 body {
   margin: 0;
-  background: radial-gradient(circle at top left, #f8faf9 0%, #f1f6f3 45%, #e9f1ed 100%);
+  min-width: 320px;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at 10% 0%, rgba(255, 255, 255, 0.72), transparent 32rem),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.38), transparent 42%),
+    var(--background);
+  color: var(--ink);
+}
+
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0.28;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 220 220' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E");
 }
 
 [data-theme='dark'] body {
-  background: radial-gradient(circle at top left, #0f1718 0%, #0b0f10 45%, #0b1215 100%);
+  background:
+    radial-gradient(circle at 12% 0%, rgba(255, 71, 87, 0.18), transparent 28rem),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.06), transparent 44%),
+    var(--background);
 }
 
-img {
+img,
+video {
   max-width: 100%;
   display: block;
 }
 
-button {
-  font-family: inherit;
+button,
+input,
+select {
+  font: inherit;
+}
+
+button,
+select,
+input[type='file'] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: rgba(255, 71, 87, 0.22);
 }
